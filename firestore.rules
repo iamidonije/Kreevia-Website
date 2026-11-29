@@ -1,0 +1,246 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net: Default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // Global Hardened Primitives
+    // =========================================================================
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidEmail(val) {
+      return val is string
+        && val.size() >= 5
+        && val.size() <= 160
+        && val.matches('^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$');
+    }
+
+    function isValidLanguage(lang) {
+      return lang in ['en', 'ha', 'yo', 'ig', 'fr', 'es'];
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'iamidonije@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin()
+        || (isVerifiedUser() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    // =========================================================================
+    // Validation Blueprints (Synced verbatim with firebase-blueprint.json)
+    // =========================================================================
+    function isValidUserProfile(data) {
+      return data.keys().hasAll([
+          'uid',
+          'displayName',
+          'email',
+          'photoURL',
+          'preferredLanguage',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'displayName',
+          'email',
+          'photoURL',
+          'preferredLanguage',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && isValidEmail(data.email)
+        && data.photoURL is string && data.photoURL.size() <= 500
+        && isValidLanguage(data.preferredLanguage)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidProjectInquiry(data) {
+      return data.keys().hasAll([
+          'submitterUid',
+          'fullName',
+          'email',
+          'organization',
+          'phone',
+          'businessScale',
+          'services',
+          'timeline',
+          'summary',
+          'language',
+          'status',
+          'studioNotes',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'submitterUid',
+          'fullName',
+          'email',
+          'organization',
+          'phone',
+          'businessScale',
+          'services',
+          'timeline',
+          'summary',
+          'language',
+          'status',
+          'studioNotes',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.submitterUid)
+        && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120
+        && isValidEmail(data.email)
+        && data.organization is string && data.organization.size() >= 1 && data.organization.size() <= 140
+        && data.phone is string && data.phone.size() <= 40
+        && data.businessScale in ['growing', 'enterprise']
+        && data.services is list
+        && data.services.size() >= 1
+        && data.services.size() <= 4
+        && data.services[0] is string
+        && data.services.hasOnly(['software', 'product-design', 'ai-automation', 'branding'])
+        && data.timeline is string && data.timeline.size() >= 1 && data.timeline.size() <= 80
+        && data.summary is string && data.summary.size() >= 15 && data.summary.size() <= 2500
+        && isValidLanguage(data.language)
+        && data.status in ['new', 'reviewing', 'scheduled', 'archived']
+        && data.studioNotes is string && data.studioNotes.size() <= 1500
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // =========================================================================
+    // Collection: /admins/{adminId}
+    // Trusted studio administrator registry (strictly immutable from client SDK)
+    // =========================================================================
+    match /admins/{adminId} {
+      allow get: if isVerifiedUser() && isValidId(adminId) && (isOwner(adminId) || isAdmin());
+      allow list: if false;
+      allow create, update, delete: if false;
+    }
+
+    // =========================================================================
+    // Collection: /users/{userId}
+    // Private user profiles (PII strictly isolated to owner or studio admin)
+    // =========================================================================
+    match /users/{userId} {
+      allow get: if isVerifiedUser() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isVerifiedUser() && existing().uid == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == userId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Owner profile preference sync
+          (
+            isOwner(userId)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName',
+              'email',
+              'photoURL',
+              'preferredLanguage',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // =========================================================================
+    // Collection: /inquiries/{inquiryId}
+    // Client project briefs (PII isolated to submitter or studio admin)
+    // =========================================================================
+    match /inquiries/{inquiryId} {
+      allow get: if isVerifiedUser()
+        && isValidId(inquiryId)
+        && (existing().submitterUid == request.auth.uid || isAdmin());
+
+      // Query Enforcer (zero DB lookup in list): Clients list own briefs; studio admin lists all
+      allow list: if isVerifiedUser()
+        && (existing().submitterUid == request.auth.uid || isBootstrappedAdmin());
+
+      allow create: if isVerifiedUser()
+        && isValidId(inquiryId)
+        && isValidProjectInquiry(incoming())
+        && incoming().submitterUid == request.auth.uid
+        && incoming().status == 'new'
+        && incoming().studioNotes == ''
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(inquiryId)
+        && isValidProjectInquiry(incoming())
+        && incoming().submitterUid == existing().submitterUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1 (Tier 1 - Studio Admin): Triage status and internal studio notes
+          (
+            isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status',
+              'studioNotes',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action 2 (Tier 2 - Submitter): Withdraw/archive own non-terminal brief
+          (
+            existing().submitterUid == request.auth.uid
+            && existing().status != 'archived'
+            && incoming().status == 'archived'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isVerifiedUser() && isValidId(inquiryId) && isAdmin();
+    }
+  }
+}
